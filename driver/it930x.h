@@ -32,10 +32,24 @@ enum it930x_gpio_mode {
 	IT930X_GPIO_OUT,
 };
 
+#define IT930X_PID_SLOT_NUM	64
+
 struct it930x_pid_filter {
 	bool block;
 	int num;
-	u16 pid[64];
+	u16 pid[IT930X_PID_SLOT_NUM];
+};
+
+/*
+ * Overall remap_mode for the chip's per-port PID filter.
+ * Used by it930x_pid_filter_set_mode(); the active-slot table is
+ * preserved across mode changes, only the on-chip pass/block/off
+ * gate toggles.
+ */
+enum it930x_filter_mode {
+	IT930X_PID_FILTER_OFF   = 0,	/* filter disabled, all PIDs pass */
+	IT930X_PID_FILTER_PASS  = 1,	/* only active slots' PIDs pass */
+	IT930X_PID_FILTER_BLOCK = 2,	/* active slots' PIDs are blocked */
 };
 
 struct it930x_stream_input {
@@ -91,6 +105,37 @@ int it930x_set_gpio_mode(struct it930x_bridge *it930x,
 int it930x_enable_gpio(struct it930x_bridge *it930x, int gpio, bool enable);
 int it930x_read_gpio(struct it930x_bridge *it930x, int gpio, bool *high);
 int it930x_write_gpio(struct it930x_bridge *it930x, int gpio, bool high);
+/*
+ * Per-input-port PID filter primitives. Driver-owned slot bookkeeping
+ * means each primitive only writes the chip registers it actually
+ * needs to change.
+ *
+ *   add / remove : idempotent single-PID operations. Adding a PID
+ *                  already present, or removing one not present,
+ *                  returns 0 without touching the chip.
+ *   reset        : disable every active slot and set mode to OFF.
+ *   set_mode     : write the per-port remap_mode register only;
+ *                  slot table is preserved.
+ *
+ * All four are i2c-bus operations under a per-port mutex held by the
+ * driver. -EBUSY from add means no free slot left (we cap at
+ * IT930X_PID_SLOT_NUM). -EIO is propagated from i2c failures.
+ */
+int it930x_pid_filter_add(struct it930x_bridge *it930x, int input_idx,
+			  u16 pid);
+int it930x_pid_filter_remove(struct it930x_bridge *it930x, int input_idx,
+			     u16 pid);
+int it930x_pid_filter_reset(struct it930x_bridge *it930x, int input_idx);
+int it930x_pid_filter_set_mode(struct it930x_bridge *it930x, int input_idx,
+			       enum it930x_filter_mode mode);
+
+/*
+ * Convenience: replace the entire filter via diff against the current
+ * slot state. Built on top of the four primitives above so the
+ * steady-state "filter grew by one PID" case only writes three chip
+ * registers instead of the full table. Existing callers don't need
+ * to change.
+ */
 int it930x_set_pid_filter(struct it930x_bridge *it930x, int input_idx,
 			  struct it930x_pid_filter *filter);
 int it930x_purge_psb(struct it930x_bridge *it930x, int timeout);

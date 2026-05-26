@@ -33,6 +33,22 @@ struct ptx_freq {
 #define PTX_DISABLE_LNB_POWER	_IO(0x8d, 0x06)
 #define PTX_SET_SYSTEM_MODE	_IOW(0x8d, 0x0b, int)
 
+/* Hardware PID filter on IT930x-based devices.
+ * pass = 1 : let only the PIDs in pid[0..num-1] through, drop the rest.
+ * pass = 0 : drop the PIDs in pid[0..num-1], let the rest through.
+ * num  = 0 : disable the filter (revert to device-default behaviour).
+ * Userspace must keep num <= 64; the kernel rejects larger requests.
+ */
+#define PTX_PID_FILTER_MAX_PIDS	64
+
+struct ptx_pid_filter {
+	__u8  pass;
+	__u8  num;
+	__u16 pid[PTX_PID_FILTER_MAX_PIDS];
+};
+
+#define PTX_SET_PID_FILTER	_IOW(0x8d, 0x0c, struct ptx_pid_filter)
+
 // extended ioctls
 
 struct ptxt_cap {

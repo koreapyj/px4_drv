@@ -174,6 +174,15 @@ static int ptx_chrdev_release(struct inode *inode, struct file *file)
 		chrdev->streaming = false;
 	}
 
+	/* Drop any user-installed PID filter so the chardev is returned
+	 * to its device-default filter state for the next open(). */
+	if (chrdev->pid_filter_active &&
+	    chrdev->ops && chrdev->ops->set_pid_filter) {
+		struct ptx_pid_filter empty = { 0 };
+		(void)chrdev->ops->set_pid_filter(chrdev, &empty);
+		chrdev->pid_filter_active = false;
+	}
+
 	if (chrdev->ops && chrdev->ops->release)
 		ret = chrdev->ops->release(chrdev);
 
@@ -485,6 +494,32 @@ static long ptx_chrdev_unlocked_ioctl(struct file *file,
 			ret = -EINVAL;
 			break;
 		}
+
+		break;
+	}
+
+	case PTX_SET_PID_FILTER:
+	{
+		struct ptx_pid_filter filter;
+
+		if (!chrdev->ops || !chrdev->ops->set_pid_filter) {
+			ret = -ENOSYS;
+			break;
+		}
+
+		if (copy_from_user(&filter, (void *)arg, sizeof(filter))) {
+			ret = -EFAULT;
+			break;
+		}
+
+		if (filter.num > PTX_PID_FILTER_MAX_PIDS) {
+			ret = -EINVAL;
+			break;
+		}
+
+		ret = chrdev->ops->set_pid_filter(chrdev, &filter);
+		if (!ret)
+			chrdev->pid_filter_active = (filter.num != 0);
 
 		break;
 	}

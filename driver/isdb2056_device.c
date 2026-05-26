@@ -812,6 +812,27 @@ static int isdb2056_chrdev_set_capture(struct ptx_chrdev *chrdev, bool status)
 			: isdb2056_chrdev_stop_capture(chrdev);
 }
 
+static int isdb2056_chrdev_set_pid_filter(struct ptx_chrdev *chrdev,
+					  const struct ptx_pid_filter *filter)
+{
+	struct isdb2056_chrdev *chrdev2056 = chrdev->priv;
+	struct isdb2056_device *isdb2056 = container_of(chrdev2056,
+							struct isdb2056_device,
+							chrdev2056);
+	struct it930x_pid_filter hw_filter = { 0 };
+	unsigned int i;
+
+	if (filter->num > PTX_PID_FILTER_MAX_PIDS)
+		return -EINVAL;
+
+	hw_filter.block = (filter->pass == 0);
+	hw_filter.num = filter->num;
+	for (i = 0; i < filter->num; i++)
+		hw_filter.pid[i] = filter->pid[i];
+
+	return it930x_set_pid_filter(&isdb2056->it930x, 0, &hw_filter);
+}
+
 static int isdb2056_chrdev_read_cnr_raw(struct ptx_chrdev *chrdev, u32 *value)
 {
 	int ret = 0;
@@ -846,7 +867,8 @@ static struct ptx_chrdev_operations isdb2056_chrdev_ops = {
 	.set_capture = isdb2056_chrdev_set_capture,
 	.read_signal_strength = NULL,
 	.read_cnr = NULL,
-	.read_cnr_raw = isdb2056_chrdev_read_cnr_raw
+	.read_cnr_raw = isdb2056_chrdev_read_cnr_raw,
+	.set_pid_filter = isdb2056_chrdev_set_pid_filter
 };
 
 static int isdb2056_device_load_config(struct isdb2056_device *isdb2056,

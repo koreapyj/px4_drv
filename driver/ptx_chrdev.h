@@ -43,6 +43,8 @@ struct ptx_chrdev_operations {
 	int (*read_signal_strength)(struct ptx_chrdev *chrdev, u32 *value);
 	int (*read_cnr)(struct ptx_chrdev *chrdev, u32 *value);
 	int (*read_cnr_raw)(struct ptx_chrdev *chrdev, u32 *value);
+	int (*set_pid_filter)(struct ptx_chrdev *chrdev,
+			      const struct ptx_pid_filter *filter);
 };
 
 #define PTX_CHRDEV_SAT_SET_STREAM_ID_BEFORE_TUNE	0x00000010
@@ -80,6 +82,7 @@ struct ptx_chrdev {
 	struct ptx_tune_params params;
 	u32 options;
 	bool streaming;
+	bool pid_filter_active;
 	struct ringbuffer *ringbuf;
 	wait_queue_head_t ringbuf_wait;
 	size_t ringbuf_threshold_size;

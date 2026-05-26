@@ -1036,6 +1036,28 @@ static int px4_chrdev_read_cnr_raw_s(struct ptx_chrdev *chrdev, u32 *value)
 	return tc90522_get_cn_s(&chrdev4->tc90522, (u16 *)value);
 }
 
+static int px4_chrdev_set_pid_filter(struct ptx_chrdev *chrdev,
+				     const struct ptx_pid_filter *filter)
+{
+	struct px4_chrdev *chrdev4 = chrdev->priv;
+	struct px4_device *px4 = chrdev4->parent;
+	int input_idx = (int)(chrdev4 - px4->chrdev4);
+	struct it930x_pid_filter hw_filter = { 0 };
+	unsigned int i;
+
+	if (input_idx < 0 || input_idx >= PX4_CHRDEV_NUM)
+		return -EINVAL;
+	if (filter->num > PTX_PID_FILTER_MAX_PIDS)
+		return -EINVAL;
+
+	hw_filter.block = (filter->pass == 0);
+	hw_filter.num = filter->num;
+	for (i = 0; i < filter->num; i++)
+		hw_filter.pid[i] = filter->pid[i];
+
+	return it930x_set_pid_filter(&px4->it930x, input_idx, &hw_filter);
+}
+
 static struct ptx_chrdev_operations px4_chrdev_t_ops = {
 	.init = px4_chrdev_init,
 	.term = px4_chrdev_term_t,
@@ -1048,7 +1070,8 @@ static struct ptx_chrdev_operations px4_chrdev_t_ops = {
 	.set_capture = px4_chrdev_set_capture,
 	.read_signal_strength = NULL,
 	.read_cnr = NULL,
-	.read_cnr_raw = px4_chrdev_read_cnr_raw_t
+	.read_cnr_raw = px4_chrdev_read_cnr_raw_t,
+	.set_pid_filter = px4_chrdev_set_pid_filter
 };
 
 static struct ptx_chrdev_operations px4_chrdev_s_ops = {
@@ -1063,7 +1086,8 @@ static struct ptx_chrdev_operations px4_chrdev_s_ops = {
 	.set_capture = px4_chrdev_set_capture,
 	.read_signal_strength = NULL,
 	.read_cnr = NULL,
-	.read_cnr_raw = px4_chrdev_read_cnr_raw_s
+	.read_cnr_raw = px4_chrdev_read_cnr_raw_s,
+	.set_pid_filter = px4_chrdev_set_pid_filter
 };
 
 static int px4_parse_serial_number(struct px4_serial_number *serial,

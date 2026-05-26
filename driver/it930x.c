@@ -13,6 +13,7 @@
 #include <linux/errno.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/bitmap.h>
 #include <linux/firmware.h>
 #endif
 
@@ -26,6 +27,20 @@ struct it930x_gpio_state {
 	enum it930x_gpio_mode mode;
 };
 
+/*
+ * Per-port PID-filter state. Mirrors the chip's slot table so we can
+ * compute the diff against an incoming "replace whole filter" request
+ * and only touch the slots that actually changed.
+ */
+#define IT930X_PORT_NUM		5
+
+struct it930x_pid_filter_state {
+	struct mutex             lock;
+	enum it930x_filter_mode  mode;
+	u16                      slot_pid[IT930X_PID_SLOT_NUM];
+	DECLARE_BITMAP(slot_used, IT930X_PID_SLOT_NUM);
+};
+
 struct it930x_priv {
 	struct mutex ctrl_lock;
 	struct mutex i2c_lock;
@@ -34,6 +49,7 @@ struct it930x_priv {
 	u8 seq;
 	struct it930x_i2c_master_info i2c[3];
 	struct it930x_gpio_state status[16];
+	struct it930x_pid_filter_state filter[IT930X_PORT_NUM];
 };
 
 struct it930x_ctrl_buf {
@@ -562,6 +578,9 @@ int it930x_init(struct it930x_bridge *it930x)
 	mutex_init(&priv->i2c_lock);
 	mutex_init(&priv->gpio_lock);
 
+	for (i = 0; i < IT930X_PORT_NUM; i++)
+		mutex_init(&priv->filter[i].lock);
+
 	priv->buf = buf;
 
 	/* setup the i2c operator */
@@ -1044,86 +1063,323 @@ int it930x_write_gpio(struct it930x_bridge *it930x, int gpio, bool high)
 	return ret;
 }
 
+/* Per-port register addresses for the IT930x PID filter. */
+static const u32 it930x_remap_mode_regs[IT930X_PORT_NUM] = {
+	0xda13, 0xda25, 0xda29, 0xda2d, 0xda7f
+};
+static const u32 it930x_pid_index_regs[IT930X_PORT_NUM] = {
+	0xda15, 0xda26, 0xda2a, 0xda2e, 0xda80
+};
+
+/*
+ * Resolve input index -> hardware port number and validate. Returns
+ * 0 on success and writes the port number to *port_out; -EINVAL on
+ * an out-of-range input index or invalid port mapping. The caller
+ * is expected to use the port number to index into the per-port
+ * priv->filter[] table and the *_regs arrays above.
+ */
+static int it930x_pid_filter_resolve_port(struct it930x_bridge *it930x,
+					  int input_idx, u8 *port_out)
+{
+	u8 port;
+
+	if (input_idx < 0 || input_idx >= IT930X_PORT_NUM)
+		return -EINVAL;
+	port = it930x->config.input[input_idx].port_number;
+	if (port >= IT930X_PORT_NUM)
+		return -EINVAL;
+
+	*port_out = port;
+	return 0;
+}
+
+/*
+ * Apply a single slot write to the chip (target PID -> enable bit ->
+ * index latch). Caller holds priv->filter[port].lock.
+ */
+static int it930x_pid_filter_write_slot(struct it930x_bridge *it930x, u8 port,
+					unsigned int slot, u16 pid, bool enable)
+{
+	u8 data[2];
+	int ret;
+
+	data[0] = pid & 0xff;
+	data[1] = (pid >> 8) & 0xff;
+
+	ret = it930x_write_regs(it930x, 0xda16, data, 2);
+	if (ret)
+		return ret;
+	ret = it930x_write_reg(it930x, 0xda14, enable ? 1 : 0);
+	if (ret)
+		return ret;
+	return it930x_write_reg(it930x, it930x_pid_index_regs[port], slot);
+}
+
+int it930x_pid_filter_set_mode(struct it930x_bridge *it930x, int input_idx,
+			       enum it930x_filter_mode mode)
+{
+	struct it930x_priv *priv = it930x->priv;
+	struct it930x_pid_filter_state *st;
+	u8 port;
+	u8 data[2];
+	int ret;
+
+	ret = it930x_pid_filter_resolve_port(it930x, input_idx, &port);
+	if (ret)
+		return ret;
+	st = &priv->filter[port];
+
+	mutex_lock(&st->lock);
+
+	if (st->mode == mode) {
+		ret = 0;
+		goto out;
+	}
+
+	switch (mode) {
+	case IT930X_PID_FILTER_OFF:
+		ret = it930x_write_reg(it930x, it930x_remap_mode_regs[port], 0);
+		if (ret)
+			break;
+		/* sync_byte-only filtering when the per-PID filter is off */
+		ret = it930x_write_reg(it930x, 0xda73 + port, 1);
+		break;
+
+	case IT930X_PID_FILTER_PASS:
+	case IT930X_PID_FILTER_BLOCK:
+		ret = it930x_write_reg(it930x, it930x_remap_mode_regs[port],
+				       mode == IT930X_PID_FILTER_PASS ? 2 : 0);
+		if (ret)
+			break;
+		/* sync_byte + remap (per-PID filter active) */
+		ret = it930x_write_reg(it930x, 0xda73 + port, 3);
+		if (ret)
+			break;
+		/* pid offset = 0 */
+		data[0] = 0;
+		data[1] = 0;
+		ret = it930x_write_regs(it930x, 0xda81 + (port * 2), data, 2);
+		break;
+
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	if (!ret)
+		st->mode = mode;
+
+out:
+	mutex_unlock(&st->lock);
+	return ret;
+}
+
+/* Locked variants for use from inside it930x_set_pid_filter() and reset. */
+static int it930x_pid_filter_add_locked(struct it930x_bridge *it930x,
+					struct it930x_pid_filter_state *st,
+					u8 port, u16 pid)
+{
+	unsigned int slot;
+	int ret;
+
+	/* Already present? */
+	for (slot = 0; slot < IT930X_PID_SLOT_NUM; slot++)
+		if (test_bit(slot, st->slot_used) && st->slot_pid[slot] == pid)
+			return 0;
+
+	slot = find_first_zero_bit(st->slot_used, IT930X_PID_SLOT_NUM);
+	if (slot >= IT930X_PID_SLOT_NUM)
+		return -EBUSY;
+
+	ret = it930x_pid_filter_write_slot(it930x, port, slot, pid, true);
+	if (ret)
+		return ret;
+
+	st->slot_pid[slot] = pid;
+	set_bit(slot, st->slot_used);
+	return 0;
+}
+
+static int it930x_pid_filter_remove_locked(struct it930x_bridge *it930x,
+					   struct it930x_pid_filter_state *st,
+					   u8 port, u16 pid)
+{
+	unsigned int slot;
+	int ret;
+
+	for (slot = 0; slot < IT930X_PID_SLOT_NUM; slot++)
+		if (test_bit(slot, st->slot_used) && st->slot_pid[slot] == pid)
+			break;
+	if (slot >= IT930X_PID_SLOT_NUM)
+		return 0;  /* not present, no-op */
+
+	ret = it930x_pid_filter_write_slot(it930x, port, slot, 0, false);
+	if (ret)
+		return ret;
+
+	clear_bit(slot, st->slot_used);
+	return 0;
+}
+
+int it930x_pid_filter_add(struct it930x_bridge *it930x, int input_idx, u16 pid)
+{
+	struct it930x_priv *priv = it930x->priv;
+	struct it930x_pid_filter_state *st;
+	u8 port;
+	int ret;
+
+	ret = it930x_pid_filter_resolve_port(it930x, input_idx, &port);
+	if (ret)
+		return ret;
+	st = &priv->filter[port];
+
+	mutex_lock(&st->lock);
+	ret = it930x_pid_filter_add_locked(it930x, st, port, pid);
+	mutex_unlock(&st->lock);
+	return ret;
+}
+
+int it930x_pid_filter_remove(struct it930x_bridge *it930x, int input_idx,
+			     u16 pid)
+{
+	struct it930x_priv *priv = it930x->priv;
+	struct it930x_pid_filter_state *st;
+	u8 port;
+	int ret;
+
+	ret = it930x_pid_filter_resolve_port(it930x, input_idx, &port);
+	if (ret)
+		return ret;
+	st = &priv->filter[port];
+
+	mutex_lock(&st->lock);
+	ret = it930x_pid_filter_remove_locked(it930x, st, port, pid);
+	mutex_unlock(&st->lock);
+	return ret;
+}
+
+int it930x_pid_filter_reset(struct it930x_bridge *it930x, int input_idx)
+{
+	struct it930x_priv *priv = it930x->priv;
+	struct it930x_pid_filter_state *st;
+	u8 port;
+	unsigned int slot;
+	int ret = 0;
+
+	ret = it930x_pid_filter_resolve_port(it930x, input_idx, &port);
+	if (ret)
+		return ret;
+	st = &priv->filter[port];
+
+	mutex_lock(&st->lock);
+
+	for_each_set_bit(slot, st->slot_used, IT930X_PID_SLOT_NUM) {
+		ret = it930x_pid_filter_write_slot(it930x, port, slot, 0, false);
+		if (ret)
+			goto out;
+		clear_bit(slot, st->slot_used);
+	}
+
+	if (st->mode != IT930X_PID_FILTER_OFF) {
+		ret = it930x_write_reg(it930x, it930x_remap_mode_regs[port], 0);
+		if (ret)
+			goto out;
+		ret = it930x_write_reg(it930x, 0xda73 + port, 1);
+		if (ret)
+			goto out;
+		st->mode = IT930X_PID_FILTER_OFF;
+	}
+
+out:
+	mutex_unlock(&st->lock);
+	return ret;
+}
+
+/*
+ * Convenience: install/replace the whole filter via diff against
+ * current slot state. Reuses the locked primitives so we acquire the
+ * per-port mutex exactly once for the whole replace operation.
+ */
 int it930x_set_pid_filter(struct it930x_bridge *it930x, int input_idx,
 			  struct it930x_pid_filter *filter)
 {
-	u32 remap_mode_regs[5] = {
-		0xda13,
-		0xda25,
-		0xda29,
-		0xda2d,
-		0xda7f
-	};
-	u32 pid_index_regs[5] = {
-		0xda15,
-		0xda26,
-		0xda2a,
-		0xda2e,
-		0xda80
-	};
-	int ret = 0, i;
-	u8 port, data[2];
+	struct it930x_priv *priv = it930x->priv;
+	struct it930x_pid_filter_state *st;
+	enum it930x_filter_mode new_mode;
+	DECLARE_BITMAP(req_used, IT930X_PID_SLOT_NUM);
+	unsigned int slot;
+	u8 port;
+	int ret;
+	int i;
 
-	if (input_idx < 0 || input_idx > 4)
+	ret = it930x_pid_filter_resolve_port(it930x, input_idx, &port);
+	if (ret)
+		return ret;
+	st = &priv->filter[port];
+
+	/* Empty filter -> route through reset to keep semantics
+	 * (slot table cleared, mode -> OFF). */
+	if (!filter || !filter->num)
+		return it930x_pid_filter_reset(it930x, input_idx);
+
+	if (filter->num > IT930X_PID_SLOT_NUM)
 		return -EINVAL;
 
-	port = it930x->config.input[input_idx].port_number;
+	new_mode = filter->block ? IT930X_PID_FILTER_BLOCK
+				 : IT930X_PID_FILTER_PASS;
 
-	if (!filter || !filter->num) {
-		/* disable pid filter */
+	mutex_lock(&st->lock);
 
-		ret = it930x_write_reg(it930x, remap_mode_regs[port], 0);
-		if (ret)
-			return ret;
-
-		/* sync_byte only */
-		ret = it930x_write_reg(it930x, 0xda73 + port, 1);
-		if (ret)
-			return ret;
-
-		return 0;
-	}
-
+	/* Mark which currently-active slots correspond to requested PIDs.
+	 * Those slots will stay untouched. */
+	bitmap_zero(req_used, IT930X_PID_SLOT_NUM);
 	for (i = 0; i < filter->num; i++) {
-		data[0] = filter->pid[i] & 0xff;
-		data[1] = (filter->pid[i] >> 8) & 0xff;
-
-		/* target pid */
-		ret = it930x_write_regs(it930x, 0xda16, data, 2);
-		if (ret)
-			return ret;
-
-		/* enable */
-		ret = it930x_write_reg(it930x, 0xda14, 1);
-		if (ret)
-			return ret;
-
-		/* index */
-		ret = it930x_write_reg(it930x, pid_index_regs[port], i);
-		if (ret)
-			return ret;
+		for (slot = 0; slot < IT930X_PID_SLOT_NUM; slot++) {
+			if (test_bit(slot, st->slot_used) &&
+			    st->slot_pid[slot] == filter->pid[i]) {
+				set_bit(slot, req_used);
+				break;
+			}
+		}
 	}
 
-	/* block or pass */
-	ret = it930x_write_reg(it930x, remap_mode_regs[port],
-			       (filter->block) ? 0 : 2);
-	if (ret)
-		return ret;
+	/* Disable slots whose PID is no longer requested. */
+	for_each_set_bit(slot, st->slot_used, IT930X_PID_SLOT_NUM) {
+		if (test_bit(slot, req_used))
+			continue;
+		ret = it930x_pid_filter_write_slot(it930x, port, slot, 0, false);
+		if (ret)
+			goto out;
+		clear_bit(slot, st->slot_used);
+	}
 
-	/* sync_byte and remap */
-	ret = it930x_write_reg(it930x, 0xda73 + port, 3);
-	if (ret)
-		return ret;
+	/* Add new PIDs that aren't already in the slot table. */
+	for (i = 0; i < filter->num; i++) {
+		bool present = false;
 
-	data[0] = 0;
-	data[1] = 0;
+		for (slot = 0; slot < IT930X_PID_SLOT_NUM; slot++)
+			if (test_bit(slot, st->slot_used) &&
+			    st->slot_pid[slot] == filter->pid[i]) {
+				present = true;
+				break;
+			}
+		if (present)
+			continue;
 
-	/* pid offset */
-	ret = it930x_write_regs(it930x, 0xda81 + (port * 2), data, 2);
-	if (ret)
-		return ret;
+		ret = it930x_pid_filter_add_locked(it930x, st, port,
+						   filter->pid[i]);
+		if (ret)
+			goto out;
+	}
 
-	return 0;
+	mutex_unlock(&st->lock);
+
+	/* Mode flip (or first-time activation) — its own locked write. */
+	return it930x_pid_filter_set_mode(it930x, input_idx, new_mode);
+
+out:
+	mutex_unlock(&st->lock);
+	return ret;
 }
 
 int it930x_purge_psb(struct it930x_bridge *it930x, int timeout)

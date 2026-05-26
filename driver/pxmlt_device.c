@@ -641,6 +641,28 @@ static int pxmlt_chrdev_set_capture(struct ptx_chrdev *chrdev, bool status)
 			: pxmlt_chrdev_stop_capture(chrdev);
 }
 
+static int pxmlt_chrdev_set_pid_filter(struct ptx_chrdev *chrdev,
+				       const struct ptx_pid_filter *filter)
+{
+	struct pxmlt_chrdev *chrdevm = chrdev->priv;
+	struct pxmlt_device *pxmlt = chrdevm->parent;
+	int input_idx = (int)(chrdevm - pxmlt->chrdevm);
+	struct it930x_pid_filter hw_filter = { 0 };
+	unsigned int i;
+
+	if (input_idx < 0 || input_idx >= pxmlt->chrdevm_num)
+		return -EINVAL;
+	if (filter->num > PTX_PID_FILTER_MAX_PIDS)
+		return -EINVAL;
+
+	hw_filter.block = (filter->pass == 0);
+	hw_filter.num = filter->num;
+	for (i = 0; i < filter->num; i++)
+		hw_filter.pid[i] = filter->pid[i];
+
+	return it930x_set_pid_filter(&pxmlt->it930x, input_idx, &hw_filter);
+}
+
 /* 10 to 34 dB, 0.5 dB unit */
 static const struct {
 	u16 val;
@@ -848,7 +870,8 @@ static struct ptx_chrdev_operations pxmlt_chrdev_ops = {
 	.set_capture = pxmlt_chrdev_set_capture,
 	.read_signal_strength = NULL,
 	.read_cnr = NULL,
-	.read_cnr_raw = pxmlt_chrdev_read_cnr_raw
+	.read_cnr_raw = pxmlt_chrdev_read_cnr_raw,
+	.set_pid_filter = pxmlt_chrdev_set_pid_filter
 };
 
 static const struct {
