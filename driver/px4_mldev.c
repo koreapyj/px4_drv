@@ -74,6 +74,9 @@ int px4_mldev_alloc(struct px4_mldev **mldev,  enum px4_mldev_mode mode,
 	list_add_tail(&m->list, &px4_mldev_list);
 	mutex_unlock(&px4_mldev_glock);
 
+	dev_info(px4->dev,
+		 "px4_mldev_alloc: serial: %014llu, side: %u, mode: %u\n",
+		 px4->serial.serial_number, dev_id + 1, mode);
 	*mldev = m;
 
 	return 0;
@@ -114,6 +117,10 @@ int px4_mldev_add(struct px4_mldev *mldev, struct px4_device *px4)
 		ret = -EINVAL;
 		goto exit;
 	}
+
+	dev_info(px4->dev,
+		 "px4_mldev_add: serial: %014llu, side: %u, mode: %u\n",
+		 mldev->serial_number, dev_id + 1, mldev->mode);
 
 	if (mldev->dev[dev_id]) {
 		ret = -EALREADY;
@@ -282,8 +289,13 @@ int px4_mldev_set_power(struct px4_mldev *mldev, struct px4_device *px4,
 		    (state || !px4_mldev_get_chrdev_status(mldev, other_dev_id))) {
 			ret = mldev->backend_set_power(mldev->dev[other_dev_id],
 						       state);
-			if (!ret || !state)
+			if (!ret || !state) {
+				if (!ret)
+					dev_dbg(px4->dev,
+						"px4_mldev_set_power: side: %u, power: %s, chrdev: %u, reason: interlock\n",
+						other_dev_id + 1, state ? "on" : "off", chrdev_id);
 				mldev->power_state[other_dev_id] = state;
+			}
 		}
 	}
 

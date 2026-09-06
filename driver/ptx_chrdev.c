@@ -178,8 +178,14 @@ static int ptx_chrdev_release(struct inode *inode, struct file *file)
 	 * to its device-default filter state for the next open(). */
 	if (chrdev->pid_filter_active &&
 	    chrdev->ops && chrdev->ops->set_pid_filter) {
-		struct ptx_pid_filter empty = { 0 };
-		(void)chrdev->ops->set_pid_filter(chrdev, &empty);
+		struct ptx_pid_filter filter = { 0 };
+
+		if (chrdev->null_block_default) {
+			filter.pass = 0;
+			filter.num = 1;
+			filter.pid[0] = 0x1fff;
+		}
+		(void)chrdev->ops->set_pid_filter(chrdev, &filter);
 		chrdev->pid_filter_active = false;
 	}
 
@@ -501,6 +507,7 @@ static long ptx_chrdev_unlocked_ioctl(struct file *file,
 	case PTX_SET_PID_FILTER:
 	{
 		struct ptx_pid_filter filter;
+		bool default_restore;
 
 		if (!chrdev->ops || !chrdev->ops->set_pid_filter) {
 			ret = -ENOSYS;
@@ -512,14 +519,21 @@ static long ptx_chrdev_unlocked_ioctl(struct file *file,
 			break;
 		}
 
-		if (filter.num > PTX_PID_FILTER_MAX_PIDS) {
+		if (filter.num > PTX_PID_FILTER_MAX_PIDS || filter.pass > 1) {
 			ret = -EINVAL;
 			break;
 		}
 
+		default_restore = !filter.num;
+		if (default_restore && chrdev->null_block_default) {
+			filter.pass = 0;
+			filter.num = 1;
+			filter.pid[0] = 0x1fff;
+		}
+
 		ret = chrdev->ops->set_pid_filter(chrdev, &filter);
 		if (!ret)
-			chrdev->pid_filter_active = (filter.num != 0);
+			chrdev->pid_filter_active = !default_restore;
 
 		break;
 	}
@@ -832,8 +846,7 @@ int ptx_chrdev_context_add_group(struct ptx_chrdev_context *chrdev_ctx,
 					    base, num,
 					    PTX_CHRDEV_MINOR_IN_USE);
 
-	group = kzalloc(sizeof(*group) + (sizeof(group->chrdev[0]) * (num - 1)),
-			GFP_KERNEL);
+	group = kzalloc(struct_size(group, chrdev, num), GFP_KERNEL);
 	if (!group) {
 		ret = -ENOMEM;
 		goto fail_group;
@@ -861,6 +874,10 @@ int ptx_chrdev_context_add_group(struct ptx_chrdev_context *chrdev_ctx,
 		memset(&chrdev->params, 0, sizeof(chrdev->params));
 		chrdev->options = chrdev_config->options;
 		chrdev->streaming = false;
+		chrdev->pid_filter_active = false;
+		chrdev->null_block_default = chrdev_config->null_block_default;
+		atomic64_set(&chrdev->dropped_bytes, 0);
+		atomic64_set(&chrdev->dropped_packets, 0);
 		init_waitqueue_head(&chrdev->ringbuf_wait);
 		chrdev->ringbuf_threshold_size = chrdev_config->ringbuf_threshold_size;
 		chrdev->ringbuf_write_size = 0;
@@ -1064,10 +1081,24 @@ void ptx_chrdev_group_destroy(struct ptx_chrdev_group *chrdev_group)
 int ptx_chrdev_put_stream(struct ptx_chrdev *chrdev, void *buf, size_t len)
 {
 	int ret = 0;
+	size_t requested = len;
 
 	ret = ringbuffer_write_atomic(chrdev->ringbuf, buf, &len);
-	if (unlikely(ret && ret != -EOVERFLOW))
+	if (unlikely(ret == -EOVERFLOW)) {
+		size_t dropped = requested - len;
+		long long dropped_bytes;
+		long long dropped_packets;
+
+		dropped_bytes = atomic64_add_return(dropped,
+						   &chrdev->dropped_bytes);
+		dropped_packets = atomic64_add_return(DIV_ROUND_UP(dropped, 188),
+						     &chrdev->dropped_packets);
+		dev_warn_ratelimited(chrdev->parent->dev,
+			"ptx_chrdev_put_stream: dropped bytes: %lld, packets: %lld\n",
+			dropped_bytes, dropped_packets);
+	} else if (unlikely(ret)) {
 		return ret;
+	}
 
 	chrdev->ringbuf_write_size += len;
 

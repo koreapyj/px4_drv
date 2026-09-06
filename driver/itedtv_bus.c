@@ -12,6 +12,7 @@
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/slab.h>
 #endif
 
@@ -42,6 +43,7 @@ struct itedtv_usb_context {
 	u32 num_works;
 	struct itedtv_usb_work *works;
 	atomic_t streaming;
+	atomic_t abnormal_completions;
 };
 
 static int itedtv_usb_ctrl_tx(struct itedtv_bus *bus, void *buf, int len)
@@ -58,7 +60,11 @@ static int itedtv_usb_ctrl_tx(struct itedtv_bus *bus, void *buf, int len)
 			   buf, len,
 			   &rlen, bus->usb.ctrl_timeout);
 
+#ifdef __linux__
+	usleep_range(1000, 1500);
+#else
 	mdelay(1);
+#endif
 
 	return ret;
 }
@@ -79,7 +85,11 @@ static int itedtv_usb_ctrl_rx(struct itedtv_bus *bus, void *buf, int *len)
 
 	*len = rlen;
 
+#ifdef __linux__
+	usleep_range(1000, 1500);
+#else
 	mdelay(1);
+#endif
 
 	return ret;
 }
@@ -137,16 +147,40 @@ static void itedtv_usb_workqueue_handler(struct work_struct *work)
 
 static void itedtv_usb_complete(struct urb *urb)
 {
-#ifndef ITEDTV_BUS_USE_WORKQUEUE
 	int ret = 0;
-#endif
 	struct itedtv_usb_work *w = urb->context;
 	struct itedtv_usb_context *ctx = w->ctx;
 
 	if (unlikely(urb->status)) {
-		dev_dbg(ctx->bus->dev,
-			"itedtv_usb_complete: status: %d\n",
-			urb->status);
+		int count = atomic_inc_return(&ctx->abnormal_completions);
+
+#ifdef __linux__
+		dev_warn_ratelimited(ctx->bus->dev,
+			"itedtv_usb_complete: status: %d, abnormal completions: %d\n",
+			urb->status, count);
+#else
+		dev_warn(ctx->bus->dev,
+			 "itedtv_usb_complete: status: %d, abnormal completions: %d\n",
+			 urb->status, count);
+#endif
+		switch (urb->status) {
+		case -ENOENT:
+		case -ECONNRESET:
+		case -ESHUTDOWN:
+		case -ENODEV:
+			return;
+		default:
+			break;
+		}
+
+		if (atomic_read_acquire(&ctx->streaming) < 1)
+			return;
+
+		ret = usb_submit_urb(urb, GFP_ATOMIC);
+		if (unlikely(ret))
+			dev_err(ctx->bus->dev,
+				"itedtv_usb_complete: usb_submit_urb() failed. (ret: %d)\n",
+				ret);
 		return;
 	}
 
@@ -305,6 +339,11 @@ static int itedtv_usb_alloc_urb_buffers(struct itedtv_usb_context *ctx,
 	}
 
 	ctx->num_urb = i;
+
+	if (i < num)
+		dev_warn(bus->dev,
+			 "itedtv_usb_alloc_urb_buffers: allocated URBs: %u/%u\n",
+			 i, num);
 
 	if (!i)
 		return -ENOMEM;
@@ -561,6 +600,7 @@ int itedtv_bus_init(struct itedtv_bus *bus)
 		ctx->num_works = 0;
 		ctx->works = NULL;
 		atomic_set(&ctx->streaming, 0);
+		atomic_set(&ctx->abnormal_completions, 0);
 
 		bus->usb.priv = ctx;
 

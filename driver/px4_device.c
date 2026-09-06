@@ -1002,10 +1002,14 @@ static int px4_chrdev_stop_capture(struct ptx_chrdev *chrdev)
 
 	switch (chrdev->system_cap) {
 	case PTX_ISDB_T_SYSTEM:
+		dev_dbg(px4->dev, "px4_chrdev_stop_capture: port: %u, TS pins: off\n",
+			chrdev->id);
 		tc90522_enable_ts_pins_t(tc90522, false);
 		break;
 
 	case PTX_ISDB_S_SYSTEM:
+		dev_dbg(px4->dev, "px4_chrdev_stop_capture: port: %u, TS pins: off\n",
+			chrdev->id);
 		tc90522_enable_ts_pins_s(tc90522, false);
 		break;
 
@@ -1297,6 +1301,7 @@ int px4_device_init(struct px4_device *px4, struct device *dev,
 
 		chrdev_config[i].ringbuf_size = 188 * px4_device_params.tsdev_max_packets;
 		chrdev_config[i].ringbuf_threshold_size = chrdev_config[i].ringbuf_size / 10;
+		chrdev_config[i].null_block_default = px4_device_params.discard_null_packets;
 		chrdev_config[i].priv = &px4->chrdev4[i];
 	}
 

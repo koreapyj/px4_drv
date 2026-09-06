@@ -242,6 +242,7 @@ int ringbuffer_write_atomic(struct ringbuffer *ringbuf,
 
 	write_size = likely(actual_size + *len <= buf_size) ? *len
 							    : (buf_size - actual_size);
+	write_size -= write_size % 188;
 	if (likely(write_size)) {
 		if (likely(tail + write_size <= buf_size)) {
 			memcpy(p + tail, buf, write_size);

@@ -58,6 +58,7 @@ struct ptx_chrdev_config {
 	u32 options;
 	size_t ringbuf_size;
 	size_t ringbuf_threshold_size;
+	bool null_block_default;
 	void *priv;
 };
 
@@ -83,6 +84,9 @@ struct ptx_chrdev {
 	u32 options;
 	bool streaming;
 	bool pid_filter_active;
+	bool null_block_default;
+	atomic64_t dropped_bytes;
+	atomic64_t dropped_packets;
 	struct ringbuffer *ringbuf;
 	wait_queue_head_t ringbuf_wait;
 	size_t ringbuf_threshold_size;
@@ -103,7 +107,7 @@ struct ptx_chrdev_group {
 	void (*owner_kref_release)(struct kref *);
 	unsigned int minor_base;
 	unsigned int chrdev_num;
-	struct ptx_chrdev chrdev[1];
+	struct ptx_chrdev chrdev[];
 };
 
 #define PTX_CHRDEV_MINOR_FREE		0
